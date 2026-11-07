@@ -23,6 +23,8 @@ export interface DeviceData {
   } & Record<string, any>;
   platformType?: string;
   online?: boolean;
+  /** IANA time zone of the appliance, e.g. America/New_York. */
+  timezoneCode?: string;
 }
 
 /**

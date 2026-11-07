@@ -108,6 +108,7 @@
               "DEHUMIDIFIER",
               "AERO_TOWER",
               "OVEN",
+              "MICROWAVE",
               "RANGE",
               "COOKTOP"
             ],
@@ -121,6 +122,11 @@
           },
           "dishwasher_trigger": {
             "title": "Enable program finished trigger?",
+            "type": "boolean"
+          },
+          "clock_sync": {
+            "title": "Keep the appliance clock set",
+            "description": "Sets the clock at startup, after a power cut, after daylight-saving changes and once a night. Adds a 'Sync Clock' switch.",
             "type": "boolean"
           },
           "washer_tub_clean": {
@@ -397,6 +403,19 @@
               ],
               "condition": {
                 "functionBody": "return model.devices && model.devices[arrayIndices] && ['DISHWASHER'].includes(model.devices[arrayIndices].type);"
+              }
+            },
+            {
+              "type": "fieldset",
+              "title": "Oven / Microwave specific settings",
+              "description": "Configure oven, range and microwave settings.",
+              "expandable": true,
+              "expanded": false,
+              "items": [
+                "devices[].clock_sync"
+              ],
+              "condition": {
+                "functionBody": "return model.devices && model.devices[arrayIndices] && ['OVEN', 'RANGE', 'MICROWAVE'].includes(model.devices[arrayIndices].type);"
               }
             }
           ]

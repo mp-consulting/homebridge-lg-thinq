@@ -49,6 +49,8 @@ import {
   setVisibility,
   updateIfChanged,
 } from './cooking/services.js';
+import type { ClockSync } from './cooking/clockSync.js';
+import { OVEN_CLOCK_FIELDS, attachClockSync } from './cooking/clockSync.js';
 
 const INPUT_ID_MIN = 1;
 const INPUT_ID_MAX = 14;
@@ -178,6 +180,7 @@ export default class Oven extends BaseDevice {
 
   protected readonly pauser = new UpdatePauser(() => this.refreshCharacteristics(), USER_EDIT_PAUSE_MS);
   protected readonly commandGate = new CommandGate(ONE_SECOND_MS);
+  protected clockSync: ClockSync | null = null;
 
   /** service */
   protected ovenService: Service;
@@ -446,6 +449,17 @@ export default class Oven extends BaseDevice {
         this.ovenCommandList.probeTemperature = isFahrenheit(this.Status.data.upperCurrentTemperatureUnit) ? tempCtoF(vNum) : Math.round(vNum);
         this.markUserSelection();
       });
+
+    this.clockSync = attachClockSync({
+      platform,
+      accessory,
+      logger,
+      enabled: !!this.config.clock_sync,
+      fields: OVEN_CLOCK_FIELDS,
+      stateKey: 'ovenState',
+      // Not while the oven or a burner is on.
+      isBusy: () => this.onStatus(),
+    });
   }
 
   public get Status() {
@@ -814,6 +828,7 @@ export default class Oven extends BaseDevice {
 
   updateAccessoryCharacteristic(device: Device) {
     super.updateAccessoryCharacteristic(device);
+    this.clockSync?.onSnapshot();
     if (this.pauser.isPaused) {
       // Replayed by the pauser once the pause ends.
       this.pauser.markPending();
