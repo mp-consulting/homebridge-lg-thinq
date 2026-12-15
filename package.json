@@ -77,7 +77,7 @@
     "axios-retry": "^4.5.0",
     "class-validator": "^0.15.1",
     "commander": "^15.0.0",
-    "homebridge-lib": "^8.1.5",
+    "homebridge-lib": "^9.0.1",
     "luxon": "^3.7.2",
     "node-forge": "^1.4.0",
     "node-persist": "^4.0.4",
