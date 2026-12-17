@@ -48,6 +48,8 @@ import {
   setVisibility,
   updateIfChanged,
 } from './cooking/services.js';
+import type { ClockSync } from './cooking/clockSync.js';
+import { MICROWAVE_CLOCK_FIELDS, attachClockSync } from './cooking/clockSync.js';
 
 const INPUT_ID_MIN = 1;
 const INPUT_ID_MAX = 9;
@@ -115,7 +117,8 @@ const MICROWAVE_MODE_SWITCHES: readonly ModeSwitchDefinition[] = [
   { name: 'Defrost Mode', subtype: 'CataNicoGaTa-Control3D', mode: 'INVERTER_DEFROST' },
   { name: 'Air Fry Mode', subtype: 'CataNicoGaTa-Control4', mode: 'AIRFRY' },
   { name: 'Proof Mode', subtype: 'CataNicoGaTa-Control5', mode: 'PROOF' },
-  { name: 'Warm Mode (High)', subtype: 'CataNicoGaTa-Control5W', mode: 'WARM' },
+  // HomeKit rejects names that end in punctuation, so no "(High)".
+  { name: 'Warm Mode High', subtype: 'CataNicoGaTa-Control5W', mode: 'WARM' },
 ];
 
 const MICROWAVE_MODE_LABELS: Readonly<Record<string, string>> = {
@@ -199,6 +202,7 @@ export default class Microwave extends BaseDevice {
 
   protected readonly pauser = new UpdatePauser(() => this.refreshCharacteristics(), USER_EDIT_PAUSE_MS);
   protected readonly commandGate = new CommandGate(ONE_SECOND_MS);
+  protected clockSync: ClockSync | null = null;
 
   /** Service */
   private serviceHood: Service;
@@ -484,6 +488,16 @@ export default class Microwave extends BaseDevice {
         this.userTargetTemperature = vNum;
         this.markUserSelection();
       });
+
+    this.clockSync = attachClockSync({
+      platform,
+      accessory,
+      logger,
+      enabled: !!this.config.clock_sync,
+      fields: MICROWAVE_CLOCK_FIELDS,
+      stateKey: 'ovenState',
+      isBusy: () => this.isCooking(),
+    });
   }
 
   public get Status() {
@@ -842,6 +856,7 @@ export default class Microwave extends BaseDevice {
 
   updateAccessoryCharacteristic(device: Device) {
     super.updateAccessoryCharacteristic(device);
+    this.clockSync?.onSnapshot();
     if (this.pauser.isPaused) {
       // Replayed by the pauser once the pause ends.
       this.pauser.markPending();

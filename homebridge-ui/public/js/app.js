@@ -79,10 +79,18 @@
         { key: 'air_fast_mode', label: 'Air Fast Mode' },
       ],
     },
+    OVEN: {
+      toggles: [
+        { key: 'clock_sync', label: 'Keep clock set (after power cuts and time changes)' },
+      ],
+    },
   };
   // Type aliases
   ['WASHER_NEW', 'WASH_TOWER', 'DRYER'].forEach(t => {
     DEVICE_TYPE_FIELDS[t] = DEVICE_TYPE_FIELDS.WASHER; 
+  });
+  ['MICROWAVE', 'RANGE'].forEach(t => {
+    DEVICE_TYPE_FIELDS[t] = DEVICE_TYPE_FIELDS.OVEN;
   });
 
   // Load existing config
