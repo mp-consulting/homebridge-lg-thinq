@@ -455,7 +455,6 @@ export default class Oven extends BaseDevice {
       logger,
       enabled: !!this.config.clock_sync,
       fields: OVEN_CLOCK_FIELDS,
-      stateKey: 'ovenState',
       runCommand: command => this.commandGate.run(command),
       isBusy: () => this.isInUse(),
     });

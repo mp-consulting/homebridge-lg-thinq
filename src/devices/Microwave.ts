@@ -493,7 +493,6 @@ export default class Microwave extends BaseDevice {
       logger,
       enabled: !!this.config.clock_sync,
       fields: MICROWAVE_CLOCK_FIELDS,
-      stateKey: 'ovenState',
       runCommand: command => this.commandGate.run(command),
       isBusy: () => this.isCooking(),
     });

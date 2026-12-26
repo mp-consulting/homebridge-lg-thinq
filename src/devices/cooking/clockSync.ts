@@ -13,14 +13,13 @@
  *  - and on demand from a HomeKit switch.
  */
 import { DateTime } from 'luxon';
-import type { CharacteristicValue, Logger, PlatformAccessory } from 'homebridge';
+import type { Logger, PlatformAccessory } from 'homebridge';
 import type { AccessoryContext } from '../../baseDevice.js';
 import type { Device } from '../../models/Device.js';
 import { type DeviceModel, ValueType } from '../../models/DeviceModel.js';
 import type { LGThinQHomebridgePlatform } from '../../platform.js';
-import { normalizeBoolean } from '../../helper.js';
 import { ONE_HOUR_MS, ONE_MINUTE_MS, ONE_SECOND_MS } from '../../lib/constants.js';
-import { createSwitch, resetMomentarySwitch } from './services.js';
+import { createModeSwitch, resetMomentarySwitch } from './services.js';
 
 /** Names of the clock fields inside the SetPreference `ovenState` payload. */
 export interface ClockFields {
@@ -40,7 +39,9 @@ export const MICROWAVE_CLOCK_FIELDS: ClockFields = {
   second: 'mwoSettingClockSetTimeSec',
 };
 
-export const CLOCK_SYNC_CTRL_KEY = 'SetPreference';
+const CLOCK_SYNC_CTRL_KEY = 'SetPreference';
+/** The snapshot key holding the appliance state, and the key the command is sent under. */
+const STATE_KEY = 'ovenState';
 /** Value for settings we do not want to change and whose current value is unknown. */
 const NOT_SET = 'NOT_SET';
 const REMOTE_SETTING = 'REMOTE_SETTING';
@@ -49,14 +50,14 @@ const CMD_OPTION_KEYS: ReadonlySet<string> = new Set(['cmdOptionContentsType', '
 /** A `{{ValueName}}` slot in a command template, to be filled in by the sender. */
 const PLACEHOLDER = /^\{\{(.+)\}\}$/;
 
-export const STARTUP_DELAY_MS = ONE_MINUTE_MS;
-export const CHECK_INTERVAL_MS = 5 * ONE_MINUTE_MS;
+const STARTUP_DELAY_MS = ONE_MINUTE_MS;
+const CHECK_INTERVAL_MS = 5 * ONE_MINUTE_MS;
 /** Wait after a reconnect / "clock unset" report before sending, so the appliance settles. */
-export const EVENT_DELAY_MS = 30 * ONE_SECOND_MS;
+const EVENT_DELAY_MS = 30 * ONE_SECOND_MS;
 /** The daily sync runs at the first check after this local hour. */
-export const DAILY_SYNC_HOUR = 3;
+const DAILY_SYNC_HOUR = 3;
 /** After any sync attempt, ignore "clock not set" reports for this long (doubles after each sync they cause). */
-export const UNSET_RECHECK_MS = 10 * ONE_MINUTE_MS;
+const UNSET_RECHECK_MS = 10 * ONE_MINUTE_MS;
 /** Stop reacting to "clock not set" after this many syncs in a row did not clear it. */
 export const MAX_UNSET_SYNCS = 4;
 const RETRY_BASE_MS = 15 * ONE_MINUTE_MS;
@@ -85,15 +86,15 @@ function placeholderName(value: unknown): string | undefined {
 }
 
 /**
- * The SetPreference template for `stateKey` from the model JSON, or null when the
+ * The SetPreference `ovenState` template from the model JSON, or null when the
  * model does not declare one. Models declare it under `data` or `dataForm`, with
  * or without an `action` wrapper.
  */
-export function getPreferenceTemplate(model: Dict | undefined, stateKey = 'ovenState'): Dict | null {
+export function getPreferenceTemplate(model: Dict | undefined): Dict | null {
   const control = asDict(model?.ControlWifi);
   const action = asDict(control?.action) ?? control;
   const pref = asDict(action?.[CLOCK_SYNC_CTRL_KEY]);
-  return asDict(asDict(pref?.data)?.[stateKey]) ?? asDict(asDict(pref?.dataForm)?.[stateKey]) ?? null;
+  return asDict(asDict(pref?.data)?.[STATE_KEY]) ?? asDict(asDict(pref?.dataForm)?.[STATE_KEY]) ?? null;
 }
 
 /**
@@ -127,7 +128,6 @@ function hourRangeMax(model: DeviceModel, names: string[]): number | undefined {
 
 /** What is needed to build a model's clock command. */
 export interface ClockCommand {
-  stateKey: string;
   template: Dict;
   fields: ClockFields;
   /** False when the appliance starts the minute as the command lands. */
@@ -137,16 +137,15 @@ export interface ClockCommand {
 }
 
 /** Work out the clock command for a model, or null when the model cannot set the clock. */
-export function resolveClockCommand(model: DeviceModel | undefined, fields: ClockFields, stateKey = 'ovenState'): ClockCommand | null {
-  const template = getPreferenceTemplate(asDict(model?.data), stateKey);
+export function resolveClockCommand(model: DeviceModel | undefined, fields: ClockFields): ClockCommand | null {
+  const template = getPreferenceTemplate(asDict(model?.data));
   if (!model || !template || !(fields.hour in template) || !(fields.minute in template)) {
     return null;
   }
   // The `Value` table names the field as the template's placeholder does, else usually capitalised.
   const capitalised = fields.hour.charAt(0).toUpperCase() + fields.hour.slice(1);
-  const names = [placeholderName(template[fields.hour]), fields.hour, capitalised, `${stateKey}.${fields.hour}`];
+  const names = [placeholderName(template[fields.hour]), fields.hour, capitalised, `${STATE_KEY}.${fields.hour}`];
   return {
-    stateKey,
     template,
     fields,
     hasSeconds: !!fields.second && fields.second in template,
@@ -187,7 +186,6 @@ export function isClockUnset(state: Dict | undefined): boolean {
 
 export interface ScheduleState {
   lastSyncAt: DateTime | null;
-  lastOffset: number | null;
   pending: SyncReason | null;
 }
 
@@ -199,7 +197,7 @@ export function dueReason(state: ScheduleState, now: DateTime): SyncReason | nul
   if (!state.lastSyncAt) {
     return 'startup';
   }
-  if (state.lastOffset !== null && now.offset !== state.lastOffset) {
+  if (now.offset !== state.lastSyncAt.offset) {
     return 'time change';
   }
   const last = state.lastSyncAt.setZone(now.zone);
@@ -223,28 +221,23 @@ export interface ClockSyncOptions {
   logger: Logger;
   device: () => Device;
   fields: ClockFields;
-  /** The snapshot key holding the appliance state (ovenState). */
-  stateKey: string;
   /** True while cooking: the clock is not touched then. */
   isBusy: () => boolean;
   /**
    * Sends the command the way the appliance's other commands are sent (its command gate).
    * Resolves to false when the command was dropped because another one is in flight.
    */
-  runCommand?: (command: () => Promise<void>) => Promise<boolean>;
+  runCommand: (command: () => Promise<void>) => Promise<boolean>;
   /** For tests. */
   now?: () => DateTime;
 }
 
 export class ClockSync {
   private lastSyncAt: DateTime | null = null;
-  private lastOffset: number | null = null;
   private pending: SyncReason | null = null;
   private failures = 0;
   /** Back-off after a failed command. */
   private retryAt = 0;
-  /** Nothing is sent before this, so the appliance can settle after an event. */
-  private settleUntil = 0;
   /** Syncs in a row that "clock not set" reports caused. */
   private unsetSyncs = 0;
   private unsetRecheckAt = 0;
@@ -274,7 +267,7 @@ export class ClockSync {
   }
 
   private get state(): Dict | undefined {
-    return asDict(this.options.device().snapshot?.[this.options.stateKey]);
+    return asDict(this.options.device().snapshot?.[STATE_KEY]);
   }
 
   /** Current wall-clock time in the appliance's own time zone (falls back to the host's). */
@@ -355,7 +348,7 @@ export class ClockSync {
     }
     if (this.unsupported) {
       if (reason === 'manual') {
-        this.options.logger.warn(`[${this.name}] Clock sync is not supported by this model`);
+        this.warnUnsupported();
       }
       return;
     }
@@ -367,6 +360,10 @@ export class ClockSync {
     this.schedule(reason === 'manual' ? 0 : EVENT_DELAY_MS);
   }
 
+  private warnUnsupported(): void {
+    this.options.logger.warn(`[${this.name}] Clock sync is not supported by this model`);
+  }
+
   /** Check again in `ms`, and send nothing before then. */
   private schedule(ms: number): void {
     if (this.stopped) {
@@ -375,7 +372,6 @@ export class ClockSync {
     if (this.soonTimer) {
       clearTimeout(this.soonTimer);
     }
-    this.settleUntil = Date.now() + ms;
     this.soonTimer = setTimeout(() => {
       this.soonTimer = null;
       void this.check();
@@ -387,12 +383,12 @@ export class ClockSync {
     if (this.stopped || this.unsupported || this.inFlight) {
       return false;
     }
-    const reason = dueReason({ lastSyncAt: this.lastSyncAt, lastOffset: this.lastOffset, pending: this.pending }, this.now());
+    const reason = dueReason({ lastSyncAt: this.lastSyncAt, pending: this.pending }, this.now());
     if (!reason) {
       return false;
     }
-    const nowMs = Date.now();
-    if (nowMs < this.settleUntil || nowMs < this.retryAt) {
+    // A scheduled check is still to come: the appliance is settling after an event.
+    if (this.soonTimer || Date.now() < this.retryAt) {
       return false;
     }
     if (this.mustWait(reason)) {
@@ -439,13 +435,13 @@ export class ClockSync {
 
   private async sync(reason: SyncReason): Promise<boolean> {
     const device = this.options.device();
-    const command = resolveClockCommand(device.deviceModel, this.options.fields, this.options.stateKey);
+    const command = resolveClockCommand(device.deviceModel, this.options.fields);
     if (!command) {
       // Nothing can change that: say it once and stop checking.
       this.unsupported = true;
       this.pending = null;
       this.clearTimers();
-      this.options.logger.warn(`[${this.name}] Clock sync is not supported by this model`);
+      this.warnUnsupported();
       return false;
     }
 
@@ -463,14 +459,14 @@ export class ClockSync {
 
       let time = this.now();
       let accepted: unknown = false;
-      const sent = await (this.options.runCommand ?? runUngated)(async () => {
+      const sent = await this.options.runCommand(async () => {
         time = this.now();
         const payload = buildClockPayload(command, this.state, time);
         this.options.logger.debug(`[${this.name}] Clock sync payload: ${JSON.stringify(payload)}`);
         accepted = await this.options.platform.ThinQ?.deviceControl(device.id, {
           dataKey: null,
           dataValue: null,
-          dataSetList: { [command.stateKey]: payload },
+          dataSetList: { [STATE_KEY]: payload },
           dataGetList: null,
         }, 'Set', CLOCK_SYNC_CTRL_KEY, 'control-sync', { quiet: true });
       });
@@ -485,10 +481,8 @@ export class ClockSync {
 
       this.options.logger.info(`[${this.name}] Clock set to ${time.toFormat('h:mm a')} (${reason})`);
       this.lastSyncAt = time;
-      this.lastOffset = time.offset;
       this.pending = null;
       this.failures = 0;
-      this.retryAt = 0;
       if (reason === 'clock not set') {
         this.unsetSyncs++;
       }
@@ -514,13 +508,8 @@ export class ClockSync {
   }
 }
 
-async function runUngated(command: () => Promise<void>): Promise<boolean> {
-  await command();
-  return true;
-}
-
-export const CLOCK_SYNC_SWITCH_NAME = 'Sync Clock';
-export const CLOCK_SYNC_SWITCH_SUBTYPE = 'clock-sync';
+const CLOCK_SYNC_SWITCH_NAME = 'Sync Clock';
+const CLOCK_SYNC_SWITCH_SUBTYPE = 'clock-sync';
 
 export interface AttachClockSyncOptions extends Omit<ClockSyncOptions, 'device' | 'now'> {
   accessory: PlatformAccessory<AccessoryContext>;
@@ -542,15 +531,12 @@ export function attachClockSync(options: AttachClockSyncOptions): ClockSync | nu
   }
 
   const clockSync = new ClockSync({ ...options, device: () => accessory.context.device });
-  const service = createSwitch(platform, accessory, CLOCK_SYNC_SWITCH_NAME, CLOCK_SYNC_SWITCH_SUBTYPE);
-  service.getCharacteristic(platform.Characteristic.On)
-    .onGet(() => false)
-    .onSet((value: CharacteristicValue) => {
-      if (normalizeBoolean(value)) {
-        clockSync.request('manual');
-        resetMomentarySwitch(platform, service);
-      }
-    });
+  const service = createModeSwitch(platform, accessory, CLOCK_SYNC_SWITCH_NAME, CLOCK_SYNC_SWITCH_SUBTYPE, () => false, on => {
+    if (on) {
+      clockSync.request('manual');
+      resetMomentarySwitch(platform, service);
+    }
+  });
   clockSync.start();
   return clockSync;
 }

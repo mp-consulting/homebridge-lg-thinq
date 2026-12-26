@@ -173,23 +173,23 @@ describe('clock sync helpers', () => {
     const synced = at('2026-11-06T12:00:00');
 
     it('syncs at startup and for pending requests', () => {
-      expect(dueReason({ lastSyncAt: null, lastOffset: null, pending: null }, synced)).toBe('startup');
-      expect(dueReason({ lastSyncAt: synced, lastOffset: synced.offset, pending: 'manual' }, synced)).toBe('manual');
+      expect(dueReason({ lastSyncAt: null, pending: null }, synced)).toBe('startup');
+      expect(dueReason({ lastSyncAt: synced, pending: 'manual' }, synced)).toBe('manual');
     });
 
     it('does nothing later the same day', () => {
-      expect(dueReason({ lastSyncAt: synced, lastOffset: synced.offset, pending: null }, at('2026-11-06T23:00:00'))).toBeNull();
+      expect(dueReason({ lastSyncAt: synced, pending: null }, at('2026-11-06T23:00:00'))).toBeNull();
     });
 
     it('waits for the daily sync hour on the next day', () => {
-      const state = { lastSyncAt: synced, lastOffset: synced.offset, pending: null };
+      const state = { lastSyncAt: synced, pending: null };
       expect(dueReason(state, at('2026-11-07T02:30:00'))).toBeNull();
       expect(dueReason(state, at('2026-11-07T03:05:00'))).toBe('daily');
     });
 
     it('syncs after a daylight-saving change', () => {
       const beforeDst = at('2026-11-01T00:30:00');
-      expect(dueReason({ lastSyncAt: beforeDst, lastOffset: beforeDst.offset, pending: null }, at('2026-11-01T01:30:00').plus({ hours: 1 })))
+      expect(dueReason({ lastSyncAt: beforeDst, pending: null }, at('2026-11-01T01:30:00').plus({ hours: 1 })))
         .toBe('time change');
     });
   });
@@ -231,9 +231,11 @@ describe('ClockSync', () => {
       logger: logger as any,
       device: () => device as any,
       fields: opts.oven ? OVEN_CLOCK_FIELDS : MICROWAVE_CLOCK_FIELDS,
-      stateKey: 'ovenState',
       isBusy: () => usage.busy,
-      runCommand: opts.runCommand,
+      runCommand: opts.runCommand ?? (async command => {
+        await command();
+        return true;
+      }),
       now: opts.liveClock ? undefined : () => at('2026-11-06T18:42:10'),
     });
     return { sync, deviceControl, logger, device, usage };
