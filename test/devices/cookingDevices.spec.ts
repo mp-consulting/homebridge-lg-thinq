@@ -2,6 +2,7 @@ import { vi } from 'vitest';
 import Oven from '../../src/devices/Oven.js';
 import Microwave from '../../src/devices/Microwave.js';
 import Dishwasher from '../../src/devices/Dishwasher.js';
+import { DeviceModel } from '../../src/models/DeviceModel.js';
 import { MockAccessory, MockHapStatusError, makeDevice, makePlatform } from './homebridgeMocks.js';
 
 vi.mock('homebridge', () => ({
@@ -22,6 +23,14 @@ function build<T>(
   const handler = new DeviceClass(platform, accessory, logger);
   return { handler, accessory, device, deviceControl, logger };
 }
+
+/** A model that can set the clock through SetPreference, with the given clock fields. */
+function clockModel(...fields: string[]) {
+  const ovenState = Object.fromEntries(fields.map(field => [field, '']));
+  return Object.assign(new DeviceModel({ ControlWifi: { SetPreference: { data: { ovenState } } } } as any), { lookupMonitorName: () => null });
+}
+
+const sentKeys = (deviceControl: { mock: { calls: unknown[][] } }) => deviceControl.mock.calls.map(call => call[3]);
 
 const OVEN_COOKING = {
   upperState: 'COOKING_IN_PROGRESS',
@@ -119,6 +128,73 @@ describe('Oven', () => {
   });
 });
 
+describe('Oven clock sync', () => {
+  const idle = { upperState: 'INITIAL', burnerOnCounter: 0 };
+
+  function buildRange(ovenState: Record<string, unknown>) {
+    const range = build(Oven, 'OVEN', { online: true, ovenState }, { clock_sync: true });
+    range.device.deviceModel = clockModel('settingOvenClockTimeHour', 'settingOvenClockTimeMinute');
+    return range;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('sets the clock of an idle range shortly after start-up', async () => {
+    const { handler, deviceControl } = buildRange(idle);
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(sentKeys(deviceControl)).toEqual(['SetPreference']);
+    handler.destroy();
+  });
+
+  it.each([
+    ['the upper oven', { ...idle, upperState: 'COOKING_IN_PROGRESS' }],
+    ['the lower oven of a double oven', { ...idle, lowerState: 'COOKING_IN_PROGRESS' }],
+    ['a burner', { ...idle, burnerOnCounter: 1 }],
+  ])('leaves the clock alone while %s is on', async (_name, ovenState) => {
+    const { handler, deviceControl } = buildRange(ovenState);
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    expect(deviceControl).not.toHaveBeenCalled();
+    handler.destroy();
+  });
+
+  it('treats an idle lower oven as not in use', () => {
+    const { handler } = buildRange({ ...idle, lowerState: 'INITIAL' });
+    expect(handler.isInUse()).toBe(false);
+    handler.destroy();
+  });
+
+  it('stops syncing once the handler is destroyed', async () => {
+    const { handler, deviceControl } = buildRange(idle);
+    handler.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    expect(deviceControl).not.toHaveBeenCalled();
+  });
+
+  it('does not send the clock while another command is in flight', async () => {
+    const { handler, deviceControl } = buildRange(idle);
+    let finish = (_accepted: boolean) => {};
+    deviceControl.mockImplementationOnce(() => new Promise<boolean>(resolve => {
+      finish = resolve;
+    }));
+    const timer = handler.sendTimerCommand(60);
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(sentKeys(deviceControl)).toEqual(['SetTimer']);
+
+    finish(true);
+    await timer;
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(sentKeys(deviceControl)).toEqual(['SetTimer', 'SetPreference']);
+    handler.destroy();
+  });
+});
+
 describe('Microwave', () => {
   const idle = { LWOState: 'INITIAL', LWOManualCookName: 'STANDBY', mwoVentSpeedLevel: 1, mwoLampLevel: 0, LWOMGTPowerLevel: '7' };
 
@@ -133,6 +209,31 @@ describe('Microwave', () => {
     const power = accessory.byId('Lightbulb', 'YourUniqueIdentifier-59SP');
     expect(power.value('Brightness')).toBe(70);
     expect(power.getCharacteristic({ typeName: 'Brightness' }).getHandler!()).toBe(70);
+  });
+
+  it('keeps the name of the Warm Mode (High) switch', () => {
+    const { accessory } = build(Microwave, 'MICROWAVE', { ovenState: idle });
+    expect(accessory.byId('Switch', 'CataNicoGaTa-Control5W').displayName).toBe('Warm Mode (High)');
+  });
+
+  it('stops clock sync once the handler is destroyed', async () => {
+    vi.useFakeTimers();
+    try {
+      const { handler, device, deviceControl } = build(Microwave, 'MICROWAVE', { online: true, ovenState: idle }, { clock_sync: true });
+      device.deviceModel = clockModel('mwoSettingClockSetTimeHour', 'mwoSettingClockSetTimeMin', 'mwoSettingClockSetTimeSec');
+      handler.destroy();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(15 * 60_000);
+      expect(deviceControl).not.toHaveBeenCalled();
+
+      const live = build(Microwave, 'MICROWAVE', { online: true, ovenState: idle }, { clock_sync: true });
+      live.device.deviceModel = clockModel('mwoSettingClockSetTimeHour', 'mwoSettingClockSetTimeMin', 'mwoSettingClockSetTimeSec');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(sentKeys(live.deviceControl)).toEqual(['SetPreference']);
+      live.handler.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('only sends a stop command when the microwave is cooking', async () => {

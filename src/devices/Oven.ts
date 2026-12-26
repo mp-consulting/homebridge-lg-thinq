@@ -49,6 +49,7 @@ import {
   setVisibility,
   updateIfChanged,
 } from './cooking/services.js';
+import { type ClockSync, OVEN_CLOCK_FIELDS, attachClockSync } from './cooking/clockSync.js';
 
 const INPUT_ID_MIN = 1;
 const INPUT_ID_MAX = 14;
@@ -178,6 +179,7 @@ export default class Oven extends BaseDevice {
 
   protected readonly pauser = new UpdatePauser(() => this.refreshCharacteristics(), USER_EDIT_PAUSE_MS);
   protected readonly commandGate = new CommandGate(ONE_SECOND_MS);
+  protected clockSync: ClockSync | null = null;
 
   /** service */
   protected ovenService: Service;
@@ -446,6 +448,16 @@ export default class Oven extends BaseDevice {
         this.ovenCommandList.probeTemperature = isFahrenheit(this.Status.data.upperCurrentTemperatureUnit) ? tempCtoF(vNum) : Math.round(vNum);
         this.markUserSelection();
       });
+
+    this.clockSync = attachClockSync({
+      platform,
+      accessory,
+      logger,
+      enabled: !!this.config.clock_sync,
+      fields: OVEN_CLOCK_FIELDS,
+      runCommand: command => this.commandGate.run(command),
+      isBusy: () => this.isInUse(),
+    });
   }
 
   public get Status() {
@@ -459,6 +471,7 @@ export default class Oven extends BaseDevice {
   }
 
   public destroy(): void {
+    this.clockSync?.stop();
     this.pauser.dispose();
     this.commandGate.dispose();
     super.destroy();
@@ -598,6 +611,19 @@ export default class Oven extends BaseDevice {
   /** The range (oven or any burner) is in use. */
   onStatus(): boolean {
     return this.isOvenOn() || this.burnerCount() > 0;
+  }
+
+  /**
+   * The lower cavity of a double oven is active. Its key is assumed to mirror `upperState`,
+   * as the `lower*` timer fields mirror the `upper*` ones; single ovens do not report it.
+   */
+  isLowerOvenOn(): boolean {
+    return textExcludes(this.Status.data.lowerState, 'INITIAL');
+  }
+
+  /** Any cavity or burner is in use: no setting is changed behind the cook's back then. */
+  isInUse(): boolean {
+    return this.onStatus() || this.isLowerOvenOn();
   }
 
   serviceActive(): 0 | 1 {
@@ -814,6 +840,7 @@ export default class Oven extends BaseDevice {
 
   updateAccessoryCharacteristic(device: Device) {
     super.updateAccessoryCharacteristic(device);
+    this.clockSync?.onSnapshot();
     if (this.pauser.isPaused) {
       // Replayed by the pauser once the pause ends.
       this.pauser.markPending();

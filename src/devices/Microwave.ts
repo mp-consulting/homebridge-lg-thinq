@@ -48,6 +48,7 @@ import {
   setVisibility,
   updateIfChanged,
 } from './cooking/services.js';
+import { type ClockSync, MICROWAVE_CLOCK_FIELDS, attachClockSync } from './cooking/clockSync.js';
 
 const INPUT_ID_MIN = 1;
 const INPUT_ID_MAX = 9;
@@ -199,6 +200,7 @@ export default class Microwave extends BaseDevice {
 
   protected readonly pauser = new UpdatePauser(() => this.refreshCharacteristics(), USER_EDIT_PAUSE_MS);
   protected readonly commandGate = new CommandGate(ONE_SECOND_MS);
+  protected clockSync: ClockSync | null = null;
 
   /** Service */
   private serviceHood: Service;
@@ -484,6 +486,16 @@ export default class Microwave extends BaseDevice {
         this.userTargetTemperature = vNum;
         this.markUserSelection();
       });
+
+    this.clockSync = attachClockSync({
+      platform,
+      accessory,
+      logger,
+      enabled: !!this.config.clock_sync,
+      fields: MICROWAVE_CLOCK_FIELDS,
+      runCommand: command => this.commandGate.run(command),
+      isBusy: () => this.isCooking(),
+    });
   }
 
   public get Status() {
@@ -491,6 +503,7 @@ export default class Microwave extends BaseDevice {
   }
 
   public destroy(): void {
+    this.clockSync?.stop();
     this.pauser.dispose();
     this.commandGate.dispose();
     super.destroy();
@@ -842,6 +855,7 @@ export default class Microwave extends BaseDevice {
 
   updateAccessoryCharacteristic(device: Device) {
     super.updateAccessoryCharacteristic(device);
+    this.clockSync?.onSnapshot();
     if (this.pauser.isPaused) {
       // Replayed by the pauser once the pause ends.
       this.pauser.markPending();
