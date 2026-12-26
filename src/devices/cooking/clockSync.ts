@@ -98,10 +98,10 @@ export function findValueSpec(model: ModelData, key: string): Dict | undefined {
  */
 export function encodeHour(hour: number, spec: Dict | undefined): number {
   const max = Number(asDict(spec?.option)?.max);
-  if (Number.isFinite(max) && max === 11) {
+  if (max === 11) {
     return hour % 12;
   }
-  if (Number.isFinite(max) && max === 12) {
+  if (max === 12) {
     return hour % 12 || 12;
   }
   return hour;
