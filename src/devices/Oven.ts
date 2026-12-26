@@ -49,8 +49,7 @@ import {
   setVisibility,
   updateIfChanged,
 } from './cooking/services.js';
-import type { ClockSync } from './cooking/clockSync.js';
-import { OVEN_CLOCK_FIELDS, attachClockSync } from './cooking/clockSync.js';
+import { type ClockSync, OVEN_CLOCK_FIELDS, attachClockSync } from './cooking/clockSync.js';
 
 const INPUT_ID_MIN = 1;
 const INPUT_ID_MAX = 14;
@@ -457,8 +456,8 @@ export default class Oven extends BaseDevice {
       enabled: !!this.config.clock_sync,
       fields: OVEN_CLOCK_FIELDS,
       stateKey: 'ovenState',
-      // Not while the oven or a burner is on.
-      isBusy: () => this.onStatus(),
+      runCommand: command => this.commandGate.run(command),
+      isBusy: () => this.isInUse(),
     });
   }
 
@@ -473,6 +472,7 @@ export default class Oven extends BaseDevice {
   }
 
   public destroy(): void {
+    this.clockSync?.stop();
     this.pauser.dispose();
     this.commandGate.dispose();
     super.destroy();
@@ -612,6 +612,19 @@ export default class Oven extends BaseDevice {
   /** The range (oven or any burner) is in use. */
   onStatus(): boolean {
     return this.isOvenOn() || this.burnerCount() > 0;
+  }
+
+  /**
+   * The lower cavity of a double oven is active. Its key is assumed to mirror `upperState`,
+   * as the `lower*` timer fields mirror the `upper*` ones; single ovens do not report it.
+   */
+  isLowerOvenOn(): boolean {
+    return textExcludes(this.Status.data.lowerState, 'INITIAL');
+  }
+
+  /** Any cavity or burner is in use: no setting is changed behind the cook's back then. */
+  isInUse(): boolean {
+    return this.onStatus() || this.isLowerOvenOn();
   }
 
   serviceActive(): 0 | 1 {

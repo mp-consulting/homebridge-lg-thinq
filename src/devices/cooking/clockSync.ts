@@ -16,6 +16,7 @@ import { DateTime } from 'luxon';
 import type { CharacteristicValue, Logger, PlatformAccessory } from 'homebridge';
 import type { AccessoryContext } from '../../baseDevice.js';
 import type { Device } from '../../models/Device.js';
+import { type DeviceModel, ValueType } from '../../models/DeviceModel.js';
 import type { LGThinQHomebridgePlatform } from '../../platform.js';
 import { normalizeBoolean } from '../../helper.js';
 import { ONE_HOUR_MS, ONE_MINUTE_MS, ONE_SECOND_MS } from '../../lib/constants.js';
@@ -43,6 +44,10 @@ export const CLOCK_SYNC_CTRL_KEY = 'SetPreference';
 /** Value for settings we do not want to change and whose current value is unknown. */
 const NOT_SET = 'NOT_SET';
 const REMOTE_SETTING = 'REMOTE_SETTING';
+/** Command header fields: REMOTE_SETTING unless the model's template fixes them. */
+const CMD_OPTION_KEYS: ReadonlySet<string> = new Set(['cmdOptionContentsType', 'cmdOptionDataLength']);
+/** A `{{ValueName}}` slot in a command template, to be filled in by the sender. */
+const PLACEHOLDER = /^\{\{(.+)\}\}$/;
 
 export const STARTUP_DELAY_MS = ONE_MINUTE_MS;
 export const CHECK_INTERVAL_MS = 5 * ONE_MINUTE_MS;
@@ -50,8 +55,10 @@ export const CHECK_INTERVAL_MS = 5 * ONE_MINUTE_MS;
 export const EVENT_DELAY_MS = 30 * ONE_SECOND_MS;
 /** The daily sync runs at the first check after this local hour. */
 export const DAILY_SYNC_HOUR = 3;
-/** After any sync attempt, ignore "clock not set" reports for this long. */
+/** After any sync attempt, ignore "clock not set" reports for this long (doubles after each sync they cause). */
 export const UNSET_RECHECK_MS = 10 * ONE_MINUTE_MS;
+/** Stop reacting to "clock not set" after this many syncs in a row did not clear it. */
+export const MAX_UNSET_SYNCS = 4;
 const RETRY_BASE_MS = 15 * ONE_MINUTE_MS;
 const RETRY_MAX_MS = 6 * ONE_HOUR_MS;
 
@@ -63,41 +70,37 @@ export interface WallTime {
   second: number;
 }
 
-type ModelData = Record<string, unknown> | undefined;
 type Dict = Record<string, unknown>;
 
 function asDict(value: unknown): Dict | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Dict) : undefined;
 }
 
+function isBlank(value: unknown): boolean {
+  return value === undefined || value === null || value === '';
+}
+
+function placeholderName(value: unknown): string | undefined {
+  return typeof value === 'string' ? PLACEHOLDER.exec(value)?.[1] : undefined;
+}
+
 /**
- * The SetPreference `ovenState` template from the model JSON, or null when the
- * model does not declare one.
+ * The SetPreference template for `stateKey` from the model JSON, or null when the
+ * model does not declare one. Models declare it under `data` or `dataForm`, with
+ * or without an `action` wrapper.
  */
-export function getPreferenceTemplate(model: ModelData): Dict | null {
+export function getPreferenceTemplate(model: Dict | undefined, stateKey = 'ovenState'): Dict | null {
   const control = asDict(model?.ControlWifi);
   const action = asDict(control?.action) ?? control;
   const pref = asDict(action?.[CLOCK_SYNC_CTRL_KEY]);
-  return asDict(asDict(pref?.data)?.ovenState) ?? null;
-}
-
-/** Find a field's value spec in the model's `Value` table (keys there are usually capitalised). */
-export function findValueSpec(model: ModelData, key: string): Dict | undefined {
-  const values = asDict(model?.Value);
-  if (!values) {
-    return undefined;
-  }
-  const lower = key.toLowerCase();
-  const match = Object.keys(values).find(k => k.toLowerCase() === lower);
-  return match ? asDict(values[match]) : undefined;
+  return asDict(asDict(pref?.data)?.[stateKey]) ?? asDict(asDict(pref?.dataForm)?.[stateKey]) ?? null;
 }
 
 /**
  * Convert a 0-23 hour to what the appliance accepts. Most take 0-23, but some
  * microwaves declare a 0-11 (or 1-12) range for the hour field.
  */
-export function encodeHour(hour: number, spec: Dict | undefined): number {
-  const max = Number(asDict(spec?.option)?.max);
+export function encodeHour(hour: number, max: number | undefined): number {
   if (max === 11) {
     return hour % 12;
   }
@@ -107,35 +110,71 @@ export function encodeHour(hour: number, spec: Dict | undefined): number {
   return hour;
 }
 
-/**
- * Build the SetPreference `ovenState` payload that sets the clock and leaves
- * every other setting as it is (its current reported value, else NOT_SET).
- * Returns null when the model cannot set the clock.
- */
-export function buildClockPayload(
-  model: ModelData,
-  state: Dict | undefined,
-  fields: ClockFields,
-  time: WallTime,
-): Dict | null {
-  const template = getPreferenceTemplate(model);
-  if (!template || !(fields.hour in template) || !(fields.minute in template)) {
+/** The largest hour the model accepts, when it declares a range for the hour field. */
+function hourRangeMax(model: DeviceModel, names: string[]): number | undefined {
+  for (const name of names) {
+    try {
+      const spec = model.value(name);
+      if (spec?.type === ValueType.Range && typeof spec.max === 'number') {
+        return spec.max;
+      }
+    } catch {
+      // a value type DeviceModel does not know: try the next name
+    }
+  }
+  return undefined;
+}
+
+/** What is needed to build a model's clock command. */
+export interface ClockCommand {
+  stateKey: string;
+  template: Dict;
+  fields: ClockFields;
+  /** False when the appliance starts the minute as the command lands. */
+  hasSeconds: boolean;
+  /** Upper bound of the hour field, when the model declares one. */
+  hourMax: number | undefined;
+}
+
+/** Work out the clock command for a model, or null when the model cannot set the clock. */
+export function resolveClockCommand(model: DeviceModel | undefined, fields: ClockFields, stateKey = 'ovenState'): ClockCommand | null {
+  const template = getPreferenceTemplate(asDict(model?.data), stateKey);
+  if (!model || !template || !(fields.hour in template) || !(fields.minute in template)) {
     return null;
   }
+  // The `Value` table names the field as the template's placeholder does, else usually capitalised.
+  const capitalised = fields.hour.charAt(0).toUpperCase() + fields.hour.slice(1);
+  const names = [placeholderName(template[fields.hour]), fields.hour, capitalised, `${stateKey}.${fields.hour}`];
+  return {
+    stateKey,
+    template,
+    fields,
+    hasSeconds: !!fields.second && fields.second in template,
+    hourMax: hourRangeMax(model, names.filter(name => name !== undefined)),
+  };
+}
 
+/**
+ * Build the SetPreference payload that sets the clock and leaves every other
+ * setting as it is: what the template fixes, else the current reported value,
+ * else NOT_SET.
+ */
+export function buildClockPayload(command: ClockCommand, state: Dict | undefined, time: WallTime): Dict {
+  const { template, fields } = command;
   const payload: Dict = {};
-  for (const key of Object.keys(template)) {
-    if (key === 'cmdOptionContentsType' || key === 'cmdOptionDataLength') {
-      payload[key] = REMOTE_SETTING;
-    } else if (key === fields.hour) {
-      payload[key] = encodeHour(time.hour, findValueSpec(model, key));
+  for (const [key, templated] of Object.entries(template)) {
+    if (key === fields.hour) {
+      payload[key] = encodeHour(time.hour, command.hourMax);
     } else if (key === fields.minute) {
       payload[key] = time.minute;
-    } else if (fields.second && key === fields.second) {
+    } else if (key === fields.second) {
       payload[key] = time.second;
+    } else if (!isBlank(templated) && placeholderName(templated) === undefined) {
+      payload[key] = templated;
+    } else if (CMD_OPTION_KEYS.has(key)) {
+      payload[key] = REMOTE_SETTING;
     } else {
-      const current = state?.[key];
-      payload[key] = current === undefined || current === null || current === '' ? NOT_SET : current;
+      payload[key] = isBlank(state?.[key]) ? NOT_SET : state?.[key];
     }
   }
   return payload;
@@ -174,6 +213,11 @@ export function retryDelayMs(failures: number): number {
   return Math.min(RETRY_BASE_MS * 2 ** Math.max(0, failures - 1), RETRY_MAX_MS);
 }
 
+/** How long to ignore "clock not set" reports after `unsetSyncs` syncs did not clear them. */
+export function unsetRecheckMs(unsetSyncs: number): number {
+  return Math.min(UNSET_RECHECK_MS * 2 ** unsetSyncs, RETRY_MAX_MS);
+}
+
 export interface ClockSyncOptions {
   platform: LGThinQHomebridgePlatform;
   logger: Logger;
@@ -183,6 +227,11 @@ export interface ClockSyncOptions {
   stateKey: string;
   /** True while cooking: the clock is not touched then. */
   isBusy: () => boolean;
+  /**
+   * Sends the command the way the appliance's other commands are sent (its command gate).
+   * Resolves to false when the command was dropped because another one is in flight.
+   */
+  runCommand?: (command: () => Promise<void>) => Promise<boolean>;
   /** For tests. */
   now?: () => DateTime;
 }
@@ -192,13 +241,21 @@ export class ClockSync {
   private lastOffset: number | null = null;
   private pending: SyncReason | null = null;
   private failures = 0;
+  /** Back-off after a failed command. */
   private retryAt = 0;
-  private lastAttemptAt = 0;
+  /** Nothing is sent before this, so the appliance can settle after an event. */
+  private settleUntil = 0;
+  /** Syncs in a row that "clock not set" reports caused. */
+  private unsetSyncs = 0;
+  private unsetRecheckAt = 0;
+  private unsetGaveUp = false;
   private inFlight = false;
+  private stopped = false;
+  private unsupported = false;
   private lastOnline: boolean | undefined;
   private intervalTimer: ReturnType<typeof setInterval> | null = null;
   private soonTimer: ReturnType<typeof setTimeout> | null = null;
-  private unsupportedLogged = false;
+  private cancelWait: (() => void) | null = null;
   private offlineLogged = false;
 
   constructor(private readonly options: ClockSyncOptions) {}
@@ -207,10 +264,13 @@ export class ClockSync {
     return this.options.device().name;
   }
 
-  /** True when LG reports the appliance offline; commands would only fail then. */
-  private isOffline(): boolean {
+  /**
+   * The appliance's live online state. The snapshot is kept up to date by status
+   * updates; the device's own `online` is from discovery and goes stale.
+   */
+  private get online(): boolean | undefined {
     const device = this.options.device();
-    return (device.online ?? device.snapshot?.online) === false;
+    return device.snapshot?.online ?? device.data?.online;
   }
 
   private get state(): Dict | undefined {
@@ -229,13 +289,20 @@ export class ClockSync {
   }
 
   start(): void {
-    this.stop();
-    this.lastOnline = this.options.device().snapshot?.online;
+    this.clearTimers();
+    this.stopped = false;
+    this.lastOnline = this.online;
     this.schedule(STARTUP_DELAY_MS);
     this.intervalTimer = setInterval(() => void this.check(), CHECK_INTERVAL_MS);
   }
 
+  /** Stop for good: no timer is left and nothing more is sent, even by a sync that is waiting to send. */
   stop(): void {
+    this.stopped = true;
+    this.clearTimers();
+  }
+
+  private clearTimers(): void {
     if (this.intervalTimer) {
       clearInterval(this.intervalTimer);
       this.intervalTimer = null;
@@ -244,39 +311,71 @@ export class ClockSync {
       clearTimeout(this.soonTimer);
       this.soonTimer = null;
     }
+    this.cancelWait?.();
   }
 
   /** Call whenever a new snapshot has been merged into the device. */
   onSnapshot(): void {
-    const online = this.options.device().snapshot?.online;
+    if (this.stopped || this.unsupported) {
+      return;
+    }
+    const online = this.online;
     const cameBack = online === true && this.lastOnline === false;
     if (online !== undefined) {
       this.lastOnline = online;
     }
+    const unset = isClockUnset(this.state);
+    if (!unset) {
+      this.resetUnsetTracking();
+    }
     if (cameBack) {
       this.request('reconnected');
-    } else if (isClockUnset(this.state) && !this.inFlight && !this.pending
-      && Date.now() - this.lastAttemptAt > UNSET_RECHECK_MS) {
-      // The appliance can keep reporting UNSET for a while after a sync; don't loop on it.
-      this.request('clock not set');
+    } else if (unset && !this.inFlight && !this.pending && Date.now() >= this.unsetRecheckAt) {
+      // The appliance can keep reporting UNSET after a sync; don't loop on it.
+      if (this.unsetSyncs < MAX_UNSET_SYNCS) {
+        this.request('clock not set');
+      } else if (!this.unsetGaveUp) {
+        this.unsetGaveUp = true;
+        this.options.logger.warn(`[${this.name}] Clock still reported as not set after ${this.unsetSyncs} syncs;`
+          + ' ignoring that report until it clears, the appliance reconnects or the clock is synced by hand');
+      }
     }
   }
 
-  /** Ask for a sync soon. Manual requests skip the retry back-off. */
+  private resetUnsetTracking(): void {
+    this.unsetSyncs = 0;
+    this.unsetRecheckAt = 0;
+    this.unsetGaveUp = false;
+  }
+
+  /** Ask for a sync soon. A manual request or a reconnect starts afresh: no retry back-off. */
   request(reason: SyncReason): void {
-    this.pending = reason;
-    if (reason === 'manual') {
-      this.retryAt = 0;
-      this.schedule(0);
-    } else {
-      this.schedule(EVENT_DELAY_MS);
+    if (this.stopped) {
+      return;
     }
+    if (this.unsupported) {
+      if (reason === 'manual') {
+        this.options.logger.warn(`[${this.name}] Clock sync is not supported by this model`);
+      }
+      return;
+    }
+    this.pending = reason;
+    if (reason === 'manual' || reason === 'reconnected') {
+      this.retryAt = 0;
+      this.resetUnsetTracking();
+    }
+    this.schedule(reason === 'manual' ? 0 : EVENT_DELAY_MS);
   }
 
+  /** Check again in `ms`, and send nothing before then. */
   private schedule(ms: number): void {
+    if (this.stopped) {
+      return;
+    }
     if (this.soonTimer) {
       clearTimeout(this.soonTimer);
     }
+    this.settleUntil = Date.now() + ms;
     this.soonTimer = setTimeout(() => {
       this.soonTimer = null;
       void this.check();
@@ -285,48 +384,68 @@ export class ClockSync {
 
   /** Run one scheduling check; sends the clock if it is due. Returns true when a sync was sent and accepted. */
   async check(): Promise<boolean> {
-    if (this.inFlight) {
+    if (this.stopped || this.unsupported || this.inFlight) {
       return false;
     }
-    const now = this.now();
-    const reason = dueReason({ lastSyncAt: this.lastSyncAt, lastOffset: this.lastOffset, pending: this.pending }, now);
+    const reason = dueReason({ lastSyncAt: this.lastSyncAt, lastOffset: this.lastOffset, pending: this.pending }, this.now());
     if (!reason) {
       return false;
     }
-    if (Date.now() < this.retryAt) {
+    const nowMs = Date.now();
+    if (nowMs < this.settleUntil || nowMs < this.retryAt) {
       return false;
     }
-    if (this.isOffline()) {
-      // onSnapshot() asks for a sync as soon as the appliance is back online.
-      if (!this.offlineLogged) {
-        this.offlineLogged = true;
-        this.options.logger.debug(`[${this.name}] Clock sync (${reason}) waiting: appliance is offline`);
-      }
-      return false;
-    }
-    this.offlineLogged = false;
-    if (this.options.isBusy()) {
-      this.options.logger.debug(`[${this.name}] Clock sync (${reason}) postponed: appliance is in use`);
+    if (this.mustWait(reason)) {
       return false;
     }
     return this.sync(reason);
   }
 
+  /** True (and says why in the debug log) when the clock must not be sent now. */
+  private mustWait(reason: SyncReason): boolean {
+    // LG reports the appliance offline: a command would only fail.
+    if (this.online === false) {
+      // onSnapshot() asks for a sync as soon as the appliance is back online.
+      if (!this.offlineLogged) {
+        this.offlineLogged = true;
+        this.options.logger.debug(`[${this.name}] Clock sync (${reason}) waiting: appliance is offline`);
+      }
+      return true;
+    }
+    this.offlineLogged = false;
+    if (this.options.isBusy()) {
+      this.options.logger.debug(`[${this.name}] Clock sync (${reason}) postponed: appliance is in use`);
+      return true;
+    }
+    return false;
+  }
+
+  /** Wait for the next minute to start, unless it just did. stop() ends the wait early. */
+  private async waitForMinuteStart(): Promise<void> {
+    const before = this.now();
+    const msIntoMinute = before.second * ONE_SECOND_MS + before.millisecond;
+    if (msIntoMinute <= 2 * ONE_SECOND_MS) {
+      return;
+    }
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(() => this.cancelWait?.(), ONE_MINUTE_MS - msIntoMinute + 500);
+      this.cancelWait = () => {
+        clearTimeout(timer);
+        this.cancelWait = null;
+        resolve();
+      };
+    });
+  }
+
   private async sync(reason: SyncReason): Promise<boolean> {
     const device = this.options.device();
-    const model = device.deviceModel?.data as ModelData;
-    const { fields } = this.options;
-    const template = getPreferenceTemplate(model);
-    const hasSeconds = !!fields.second && !!template && fields.second in template;
-
-    if (!buildClockPayload(model, this.state, fields, { hour: 0, minute: 0, second: 0 })) {
-      if (!this.unsupportedLogged) {
-        this.unsupportedLogged = true;
-        this.options.logger.warn(`[${this.name}] Clock sync is not supported by this model`);
-      }
+    const command = resolveClockCommand(device.deviceModel, this.options.fields, this.options.stateKey);
+    if (!command) {
+      // Nothing can change that: say it once and stop checking.
+      this.unsupported = true;
       this.pending = null;
-      this.lastSyncAt = this.now();
-      this.lastOffset = this.lastSyncAt.offset;
+      this.clearTimers();
+      this.options.logger.warn(`[${this.name}] Clock sync is not supported by this model`);
       return false;
     }
 
@@ -334,25 +453,32 @@ export class ClockSync {
     try {
       // Without a seconds field the appliance starts the minute when the command lands:
       // send it right after the minute turns so the clock is not up to a minute behind.
-      if (!hasSeconds) {
-        const before = this.now();
-        const msIntoMinute = before.second * ONE_SECOND_MS + before.millisecond;
-        if (msIntoMinute > 2 * ONE_SECOND_MS) {
-          await new Promise(resolve => setTimeout(resolve, ONE_MINUTE_MS - msIntoMinute + 500));
+      if (!command.hasSeconds) {
+        await this.waitForMinuteStart();
+        // Up to a minute went by: cooking may have started, or the appliance gone.
+        if (this.stopped || this.mustWait(reason)) {
+          return false;
         }
       }
 
-      const time = this.now();
-      const ovenState = buildClockPayload(model, this.state, fields, time);
-      this.options.logger.debug(`[${this.name}] Clock sync payload: ${JSON.stringify(ovenState)}`);
-
-      const accepted = await this.options.platform.ThinQ?.deviceControl(device.id, {
-        dataKey: null,
-        dataValue: null,
-        dataSetList: { ovenState },
-        dataGetList: null,
-      }, 'Set', CLOCK_SYNC_CTRL_KEY, 'control-sync', { quiet: true });
-
+      let time = this.now();
+      let accepted: unknown = false;
+      const sent = await (this.options.runCommand ?? runUngated)(async () => {
+        time = this.now();
+        const payload = buildClockPayload(command, this.state, time);
+        this.options.logger.debug(`[${this.name}] Clock sync payload: ${JSON.stringify(payload)}`);
+        accepted = await this.options.platform.ThinQ?.deviceControl(device.id, {
+          dataKey: null,
+          dataValue: null,
+          dataSetList: { [command.stateKey]: payload },
+          dataGetList: null,
+        }, 'Set', CLOCK_SYNC_CTRL_KEY, 'control-sync', { quiet: true });
+      });
+      if (!sent) {
+        this.options.logger.debug(`[${this.name}] Clock sync (${reason}) postponed: another command is being sent`);
+        this.schedule(EVENT_DELAY_MS);
+        return false;
+      }
       if (!accepted) {
         throw new Error('command was not accepted by the appliance');
       }
@@ -363,11 +489,14 @@ export class ClockSync {
       this.pending = null;
       this.failures = 0;
       this.retryAt = 0;
+      if (reason === 'clock not set') {
+        this.unsetSyncs++;
+      }
       return true;
     } catch (error) {
       // Keep the reason so the next check retries it.
       this.pending = reason;
-      if (this.isOffline()) {
+      if (this.online === false) {
         // Went offline mid-sync: no back-off, it syncs again when the appliance reconnects.
         this.options.logger.debug(`[${this.name}] Clock sync (${reason}) failed: appliance went offline`);
         return false;
@@ -380,9 +509,14 @@ export class ClockSync {
       return false;
     } finally {
       this.inFlight = false;
-      this.lastAttemptAt = Date.now();
+      this.unsetRecheckAt = Date.now() + unsetRecheckMs(this.unsetSyncs);
     }
   }
+}
+
+async function runUngated(command: () => Promise<void>): Promise<boolean> {
+  await command();
+  return true;
 }
 
 export const CLOCK_SYNC_SWITCH_NAME = 'Sync Clock';

@@ -48,8 +48,7 @@ import {
   setVisibility,
   updateIfChanged,
 } from './cooking/services.js';
-import type { ClockSync } from './cooking/clockSync.js';
-import { MICROWAVE_CLOCK_FIELDS, attachClockSync } from './cooking/clockSync.js';
+import { type ClockSync, MICROWAVE_CLOCK_FIELDS, attachClockSync } from './cooking/clockSync.js';
 
 const INPUT_ID_MIN = 1;
 const INPUT_ID_MAX = 9;
@@ -117,8 +116,7 @@ const MICROWAVE_MODE_SWITCHES: readonly ModeSwitchDefinition[] = [
   { name: 'Defrost Mode', subtype: 'CataNicoGaTa-Control3D', mode: 'INVERTER_DEFROST' },
   { name: 'Air Fry Mode', subtype: 'CataNicoGaTa-Control4', mode: 'AIRFRY' },
   { name: 'Proof Mode', subtype: 'CataNicoGaTa-Control5', mode: 'PROOF' },
-  // HomeKit rejects names that end in punctuation, so no "(High)".
-  { name: 'Warm Mode High', subtype: 'CataNicoGaTa-Control5W', mode: 'WARM' },
+  { name: 'Warm Mode (High)', subtype: 'CataNicoGaTa-Control5W', mode: 'WARM' },
 ];
 
 const MICROWAVE_MODE_LABELS: Readonly<Record<string, string>> = {
@@ -496,6 +494,7 @@ export default class Microwave extends BaseDevice {
       enabled: !!this.config.clock_sync,
       fields: MICROWAVE_CLOCK_FIELDS,
       stateKey: 'ovenState',
+      runCommand: command => this.commandGate.run(command),
       isBusy: () => this.isCooking(),
     });
   }
@@ -505,6 +504,7 @@ export default class Microwave extends BaseDevice {
   }
 
   public destroy(): void {
+    this.clockSync?.stop();
     this.pauser.dispose();
     this.commandGate.dispose();
     super.destroy();
